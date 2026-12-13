@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import transformers
+from sie_server.adapters.decision import label_scoring
 from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.sglang import decision, label_token
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
@@ -244,11 +245,11 @@ def scored(checkpoint, tmp_path, monkeypatch):
     return SimpleNamespace(path=directory, model=checkpoint.model, tokenizer=checkpoint.tokenizer)
 
 
-def test_segment_masks_labels_out_of_the_softmax_and_answers_them_not_applicable(scored, monkeypatch):
+def test_with_none_a_label_outside_the_segment_stays_in_the_softmax_and_is_answered_not_applicable(scored, monkeypatch):
     adapter, engine = loaded(scored, monkeypatch, none_label=" NONE")
     schema = {name: {"type": "noul"} for name in LABELS}
     output = adapter.extract([Item(text="you are awful", metadata={"segment": "chat"})], output_schema=schema)
-    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS", " NONE"])
+    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS", " VIOLENCE", " NONE"])
     expected = logits.softmax(0).tolist()
     answers = output.data[0]
     assert answers["spam"]["noul"] == pytest.approx(expected[0], abs=1e-12)
@@ -257,6 +258,18 @@ def test_segment_masks_labels_out_of_the_softmax_and_answers_them_not_applicable
     assert {answer["version"] for answer in answers.values()} == {"policy-2026-12-01"}
     assert len(engine.payloads) == 1
     assert engine.payloads[0]["token_ids_logprob"][0] == list(adapter._code_ids)
+
+
+def test_without_none_a_segment_chooses_among_its_own_labels(scored, monkeypatch):
+    adapter, _ = loaded(scored, monkeypatch)
+    schema = {name: {"type": "noul"} for name in LABELS}
+    output = adapter.extract([Item(text="you are awful", metadata={"segment": "chat"})], output_schema=schema)
+    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS"])
+    expected = logits.softmax(0).tolist()
+    answers = output.data[0]
+    assert answers["spam"]["noul"] == pytest.approx(expected[0], abs=1e-12)
+    assert answers["harassment"]["noul"] == pytest.approx(expected[1], abs=1e-12)
+    assert answers["violence"] == {"type": "not_applicable", "version": "policy-2026-12-01"}
 
 
 def test_checkpoint_calibration_and_version_apply_per_segment(scored, monkeypatch):
@@ -304,7 +317,7 @@ def test_segment_diagnostics_stay_bounded(scored, monkeypatch):
     for data in output.data:
         messages = {answer["message"] for answer in data.values()}
         assert len(messages) == 1
-        assert len(json.dumps(messages.pop())) <= label_token.MAX_REFUSAL_BYTES
+        assert len(json.dumps(messages.pop())) <= label_scoring.MAX_REFUSAL_BYTES
         # Every answer of a fully refused batch at the request's answer bound fits the gateway's 16 MiB read.
         largest = max(len(json.dumps({f"question_{MAX_ANSWERS}": answer})) for answer in data.values())
         assert largest * MAX_ANSWERS < 8 * 1024 * 1024
@@ -550,6 +563,33 @@ def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, 
     adapter.load("cuda:0")
     assert adapter.version == "policy-2026-12-01"
     assert launched == [snapshot.name], "the engine starts at the snapshot's commit"
+
+
+def test_a_local_checkpoint_symlink_launches_the_engine_at_the_directory_the_scoring_config_came_from(
+    scored, tmp_path, monkeypatch
+):
+    link = tmp_path / "current"
+    link.symlink_to(scored.path, target_is_directory=True)
+    launched: list[str] = []
+    original = SGLangLabelTokenAdapter.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._engine = SimpleNamespace(
+            server_url="http://localhost:30000",
+            _model_name_or_path=self._engine._model_name_or_path,
+            _check_loaded=Mock(),
+            load=Mock(side_effect=lambda device: launched.append(self._engine._model_name_or_path)),
+            unload=Mock(),
+        )
+
+    monkeypatch.setattr(SGLangLabelTokenAdapter, "__init__", init)
+    adapter = SGLangLabelTokenAdapter(str(link), prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE")
+    engine = Engine(scored.model)
+    monkeypatch.setattr(decision.requests, "Session", lambda: engine)
+    adapter.load("cuda:0")
+    assert adapter.version == "policy-2026-12-01"
+    assert launched == [str(scored.path.resolve())], "the engine loads the directory the scoring config was read from"
 
 
 def test_an_engine_response_that_breaks_the_contract_is_a_server_fault(checkpoint, monkeypatch):
